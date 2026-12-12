@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3f7bf0"/>
+      <stop offset="1" stop-color="#1c47b8"/>
+    </linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#6fa3ff"/>
+      <stop offset="1" stop-color="#2f66e0"/>
+    </linearGradient>
+    <linearGradient id="badge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#dbe7ff"/>
+    </linearGradient>
+    <filter id="s" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="12" stdDeviation="16" flood-color="#0a1f5c" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+  <g filter="url(#s)">
+    <path d="M110 250 Q110 200 160 200 L390 200 Q420 200 440 222 L480 268 L864 268 Q914 268 914 318 L914 800 Q914 850 864 850 L160 850 Q110 850 110 800 Z" fill="url(#back)"/>
+    <path d="M110 360 Q110 320 150 320 L874 320 Q914 320 914 360 L914 800 Q914 850 864 850 L160 850 Q110 850 110 800 Z" fill="url(#front)"/>
+    <rect x="110" y="320" width="804" height="6" fill="#ffffff" opacity="0.35"/>
+  </g>
+  <g filter="url(#s)">
+    <path d="M440 520 L440 470 Q440 400 512 400 Q584 400 584 470 L584 520" fill="none" stroke="url(#badge)" stroke-width="40" stroke-linecap="round"/>
+    <rect x="400" y="510" width="224" height="200" rx="38" fill="url(#badge)"/>
+    <circle cx="512" cy="590" r="24" fill="#1f4fc4"/>
+    <path d="M500 598 L524 598 L532 660 L492 660 Z" fill="#1f4fc4"/>
+  </g>
+</svg>

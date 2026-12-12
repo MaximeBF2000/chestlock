@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4f8dff"/>
+      <stop offset="0.55" stop-color="#2557d6"/>
+      <stop offset="1" stop-color="#14307f"/>
+    </linearGradient>
+    <linearGradient id="lid" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#d6e4ff"/>
+    </linearGradient>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#eef4ff"/>
+      <stop offset="1" stop-color="#b9cdf7"/>
+    </linearGradient>
+    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1d4ed8"/>
+      <stop offset="1" stop-color="#0f2a74"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#06163f" flood-opacity="0.45"/>
+    </filter>
+    <filter id="outer" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000" flood-opacity="0.30"/>
+    </filter>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)" filter="url(#outer)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="4"/>
+  <ellipse cx="512" cy="230" rx="330" ry="120" fill="#ffffff" opacity="0.08"/>
+  <g filter="url(#shadow)">
+    <!-- lid -->
+    <path d="M262 470 C262 360 340 300 512 300 C684 300 762 360 762 470 L762 500 L262 500 Z" fill="url(#lid)"/>
+    <!-- body -->
+    <rect x="262" y="512" width="500" height="250" rx="34" fill="url(#body)"/>
+    <!-- bands -->
+    <rect x="262" y="500" width="500" height="34" fill="#9db8f0"/>
+    <rect x="345" y="306" width="44" height="456" rx="10" fill="#2a5bd7" opacity="0.85"/>
+    <rect x="635" y="306" width="44" height="456" rx="10" fill="#2a5bd7" opacity="0.85"/>
+    <!-- lock plate -->
+    <rect x="442" y="452" width="140" height="170" rx="30" fill="url(#plate)"/>
+    <circle cx="512" cy="522" r="22" fill="#e8f0ff"/>
+    <path d="M500 530 L524 530 L532 586 L492 586 Z" fill="#e8f0ff"/>
+  </g>
+</svg>
