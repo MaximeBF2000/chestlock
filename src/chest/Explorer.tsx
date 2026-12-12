@@ -1,10 +1,11 @@
 import {
   ArrowDownUp, Check, ChevronLeft, ChevronRight, ClipboardPaste, Copy, CopyPlus, Eye, ExternalLink, FilePlus2, FolderInput,
   FolderOpen, FolderPlus, LayoutGrid, List, Lock, PanelLeft, PanelRight, Pencil, Plus, Scissors, Search, Settings2, Share,
-  Timer, Trash2, Upload, X, ScanEye, FolderSearch, EyeOff, Link2,
+  Timer, Trash2, Upload, X, ScanEye, FolderSearch, EyeOff, Link2, AppWindow,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, closeWindow, isTauri, on, onFileDrop, pickFiles, pickFolder } from "../api";
+import { openWithEntries } from "./openWith";
 import { ContextMenu, type MenuEntry } from "../components/ContextMenu";
 import { FolderIcon, ItemIcon } from "../components/FileIcon";
 import { ConfirmDialog, type ConfirmOptions } from "../components/Modal";
@@ -680,7 +681,8 @@ export function Explorer({ status, onStatus }: { status: ChestStatus; onStatus: 
     const one = target.length === 1 ? target[0] : null;
     const files = target.filter((t) => !t.is_dir);
     return [
-      { label: one?.is_dir ? "Open" : "Open", icon: <ExternalLink size={14} />, shortcut: "⌘O", onClick: () => target.forEach(openItem) },
+      { label: "Open", icon: <ExternalLink size={14} />, shortcut: "⌘O", onClick: () => target.forEach(openItem) },
+      { label: "Open With", icon: <AppWindow size={14} />, submenu: openWithEntries(id, target, run) },
       ...(files.length ? [{ label: "Preview", icon: <Eye size={14} />, shortcut: "Space", onClick: () => setPreview(files[0].path) }] : []),
       { label: "Quick Look", icon: <ScanEye size={14} />, onClick: () => run(() => api.quicklook(id, paths)) },
       ...(results && one ? [{ label: "Show Enclosing Folder", icon: <FolderSearch size={14} />, onClick: () => { const p = parentPath(one.path); navigate(p); setTimeout(() => selectOnly([one.path]), 120); } }] : []),

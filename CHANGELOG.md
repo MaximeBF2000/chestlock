@@ -2,6 +2,38 @@
 
 All notable changes to Chestlock. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- **Open With** in the right-click menu, below **Open**, for files and folders. Lists the apps Launch Services knows can open the item, with their icons: the default app first, then your recent picks, then the rest alphabetically. **Other…** opens any app and remembers it. Stray copies of apps (build products, apps inside `node_modules`) are left out.
+- Context menus support submenus.
+- `examples/perf.rs`: benchmark that generates test folders and times protect, unlock, lock with and without changes, and deleting the working copy.
+- README: Performance section.
+
+### Changed
+
+Protect, unlock and lock are much faster. Measured on an M5 Max, before → after:
+
+| Folder | Protect | Unlock | Lock, 1% edited |
+| --- | --- | --- | --- |
+| 20,000 × 4 KB | 60.7 s → 1.3 s | 1.0 s → 0.8 s | 0.45 s → 0.09 s |
+| 2,000 × 1 MB | 4.9 s → 0.5 s | 0.32 s → 0.22 s | 0.25 s → 0.06 s |
+| 1,000 × 6 MB + 3,000 × 20 KB | 12.0 s → 1.4 s | 1.0 s → 0.7 s | 0.31 s → 0.08 s |
+| 4 × 1 GB | 3.7 s → 1.1 s | 2.0 s → 0.7 s | 1.8 s → 0.9 s |
+
+- New blobs are flushed in one parallel pass with `fsync` instead of `F_FULLFSYNC` per file as it's written. The manifest write that follows still does a full flush, so a manifest on disk never refers to a blob that isn't. This was 95% of the time spent protecting many small files.
+- Files of 4 MB or more are encrypted and decrypted chunk by chunk on all cores, instead of one core per file.
+- Files under 256 KB run on a 4-thread pool: APFS metadata work is faster on 4 threads than on 18.
+- Buffers are sized to the file instead of 3–4 MB per file, and chunks are encrypted in place.
+- The cipher uses its NEON backend on Apple silicon (`src-tauri/.cargo/config.toml`): ~1.1 GB/s per core instead of ~0.6 GB/s. Same algorithm, same format.
+- Blobs are written straight to their final name, without a temporary file and rename.
+- A save where nothing changed writes nothing.
+- The working copy is deleted in parallel, one folder per task.
+- Decrypted files get their permissions at creation and their dates through the open file.
+- Progress updates use a lock-free throttle.
+- The blob format is unchanged. New tests check both the sequential and the parallel paths against an independent reference implementation of the format, including tamper detection.
+
 ## [1.0.1] - 2026-12-12
 
 ### Added

@@ -13,14 +13,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use filetime::FileTime;
-use parking_lot::Mutex;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
@@ -60,7 +59,7 @@ pub enum EntryKind {
     Symlink,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Entry {
     pub path: String,
     pub kind: EntryKind,
@@ -166,7 +165,9 @@ struct Reporter {
     total_items: u64,
     bytes: AtomicU64,
     items: AtomicU64,
-    last: Mutex<Instant>,
+    start: Instant,
+    /// Milliseconds since `start` of the last emitted update.
+    last_ms: AtomicU64,
     sink: ProgressFn,
 }
 
@@ -178,7 +179,8 @@ impl Reporter {
             total_items,
             bytes: AtomicU64::new(0),
             items: AtomicU64::new(0),
-            last: Mutex::new(Instant::now() - Duration::from_secs(1)),
+            start: Instant::now(),
+            last_ms: AtomicU64::new(0),
             sink,
         };
         r.emit(true);
@@ -193,12 +195,13 @@ impl Reporter {
         self.emit(false);
     }
     fn emit(&self, force: bool) {
+        // Called from many threads at once: at most one update every 80 ms.
+        let now = self.start.elapsed().as_millis() as u64;
+        let prev = self.last_ms.load(Ordering::Relaxed);
+        if !force && (now.saturating_sub(prev) < 80
+            || self.last_ms.compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_err())
         {
-            let mut last = self.last.lock();
-            if !force && last.elapsed() < Duration::from_millis(80) {
-                return;
-            }
-            *last = Instant::now();
+            return;
         }
         (self.sink)(&Progress {
             phase: self.phase,
@@ -287,6 +290,106 @@ pub fn set_bundle_bit(path: &Path) {
 }
 
 // ---------------------------------------------------------------- header / key / manifest
+
+/// Below this size, handling a file is dominated by filesystem metadata
+/// (create, rename, delete), which APFS doesn't scale past a few threads:
+/// measured on 20,000 4 KB files, 4 threads beat 18 by 25-40%. Bigger files
+/// are bound by the cipher and use every core.
+const SMALL_FILE: u64 = 256 * 1024;
+
+fn metadata_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .thread_name(|i| format!("chestlock-meta-{i}"))
+            .build()
+            .expect("thread pool")
+    })
+}
+
+/// Runs `f` for every index, small files on the metadata pool and large ones
+/// on all cores, stopping at the first error.
+fn for_each_file<F>(indices: &[usize], size_of: impl Fn(usize) -> u64, f: F) -> Result<()>
+where
+    F: Fn(usize) -> Result<()> + Sync + Send,
+{
+    let (small, large): (Vec<usize>, Vec<usize>) = indices.iter().partition(|&&i| size_of(i) < SMALL_FILE);
+    large.par_iter().try_for_each(|&i| f(i))?;
+    metadata_pool().install(|| small.par_iter().try_for_each(|&i| f(i)))
+}
+
+/// Names of the blobs currently stored in the chest.
+fn existing_blobs(chest: &Path) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Ok(shards) = fs::read_dir(chest.join(BLOBS_DIR)) else { return out };
+    for shard in shards.flatten() {
+        if let Ok(files) = fs::read_dir(shard.path()) {
+            out.extend(files.flatten().filter_map(|f| f.file_name().into_string().ok()).filter(|n| !n.ends_with(".tmp")));
+        }
+    }
+    out
+}
+
+/// Hands files, then their parent directories, to the drive with a plain
+/// `fsync`, in parallel.
+///
+/// Rust's `sync_data`/`sync_all` use `F_FULLFSYNC` on macOS, which also
+/// flushes the drive's cache and costs about a millisecond each, serialized:
+/// 19 s for 20,000 small files. A plain `fsync` is enough here because every
+/// batch of blobs is followed by a manifest write (`write_atomic`), whose
+/// `F_FULLFSYNC` flushes the drive cache, these blobs included, before the
+/// new manifest is renamed into place. So a manifest on disk always refers to
+/// blobs on disk.
+pub fn sync_files(paths: &[PathBuf]) -> Result<()> {
+    fn fsync(p: &Path) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        let f = fs::File::open(p)?;
+        if unsafe { libc::fsync(f.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+    paths.par_iter().try_for_each(|p| fsync(p))?;
+    let dirs: HashSet<&Path> = paths.iter().filter_map(|p| p.parent()).collect();
+    dirs.par_iter().try_for_each(|d| fsync(d))
+}
+
+/// Deletes a folder tree, files in parallel. Much faster than
+/// `remove_dir_all` for folders with many files.
+pub fn remove_tree(root: &Path) -> Result<()> {
+    if !root.exists() {
+        return Ok(());
+    }
+    let dirs: Vec<PathBuf> = WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_dir())
+        .map(|e| e.into_path())
+        .collect();
+    // One folder per task: threads deleting in the same folder contend on it.
+    metadata_pool().install(|| dirs.par_iter().try_for_each(|d| -> Result<()> {
+        let Ok(rd) = fs::read_dir(d) else { return Ok(()) };
+        for e in rd.flatten() {
+            if e.file_type().map(|t| !t.is_dir()).unwrap_or(false) {
+                match fs::remove_file(e.path()) {
+                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }))?;
+    // Deepest first. Anything created meanwhile is caught by remove_dir_all.
+    for d in dirs.iter().rev() {
+        if fs::remove_dir(d).is_err() && d.exists() {
+            fs::remove_dir_all(d)?;
+        }
+    }
+    Ok(())
+}
 
 pub fn is_chest(path: &Path) -> bool {
     path.join(HEADER_FILE).is_file()
@@ -450,6 +553,7 @@ pub fn encrypt_tree(
         .map(|m| m.entries.iter().map(|e| (e.path.as_str(), e)).collect())
         .unwrap_or_default();
 
+    let stored = if old.is_empty() { HashSet::new() } else { existing_blobs(chest) };
     let mut entries: Vec<Option<Entry>> = Vec::with_capacity(items.len());
     let mut todo: Vec<usize> = Vec::new();
     for (i, it) in items.iter().enumerate() {
@@ -470,7 +574,7 @@ pub fn encrypt_tree(
                     && o.mtime_s == it.mtime.0
                     && o.mtime_ns == it.mtime.1;
                 let blob = o.blob.as_ref()?;
-                (same && blob_path(chest, blob).is_file()).then(|| blob.clone())
+                (same && stored.contains(blob)).then(|| blob.clone())
             });
             match reuse {
                 Some(b) => e.blob = Some(b),
@@ -482,30 +586,40 @@ pub fn encrypt_tree(
 
     let total_bytes: u64 = todo.iter().map(|&i| items[i].size).sum();
     let rep = Reporter::new("encrypting", total_bytes, todo.len() as u64, sink);
+    // Create the shard folders up front instead of checking them per file.
     fs::create_dir_all(chest.join(BLOBS_DIR))?;
+    if !todo.is_empty() {
+        (0..=255u8).into_par_iter().try_for_each(|b| fs::create_dir_all(chest.join(BLOBS_DIR).join(format!("{b:02x}"))))?;
+    }
 
-    let results: Vec<(usize, Result<String>)> = todo
-        .par_iter()
-        .map(|&i| {
+    let slots: Vec<std::sync::Mutex<Option<Result<String>>>> = todo.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let pos: HashMap<usize, usize> = todo.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+    for_each_file(&todo, |i| items[i].size, |i| {
             let it = &items[i];
             let blob = crypto::random_id();
             let dst = blob_path(chest, &blob);
-            let r = (|| -> Result<String> {
-                fs::create_dir_all(dst.parent().unwrap())?;
-                let tmp = dst.with_extension("tmp");
-                crypto::encrypt_file(key, &blob_aad(id, &blob), &it.abs, &tmp, &|n| rep.add_bytes(n))?;
-                fs::rename(&tmp, &dst)?;
-                Ok(blob)
-            })();
+            // Written straight to its final name: a blob is random and new,
+            // and nothing refers to it until the manifest is written, so a
+            // partial blob left by a crash is just garbage that gc removes.
+            let r = crypto::encrypt_file(key, &blob_aad(id, &blob), &it.abs, &dst, &|n| rep.add_bytes(n)).map(|_| blob);
+            if r.is_err() {
+                let _ = fs::remove_file(&dst);
+            }
             rep.add_item();
-            (i, r)
-        })
-        .collect();
+            *slots[pos[&i]].lock().unwrap() = Some(r);
+            Ok(())
+        })?;
+    let results: Vec<(usize, Result<String>)> =
+        todo.iter().zip(slots).map(|(&i, s)| (i, s.into_inner().unwrap().expect("every file processed"))).collect();
 
     let mut vanished = HashSet::new();
+    let mut written = Vec::with_capacity(results.len());
     for (i, r) in results {
         match r {
-            Ok(b) => entries[i].as_mut().unwrap().blob = Some(b),
+            Ok(b) => {
+                written.push(blob_path(chest, &b));
+                entries[i].as_mut().unwrap().blob = Some(b);
+            }
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 // File deleted while we were encrypting — drop it.
                 vanished.insert(i);
@@ -513,6 +627,8 @@ pub fn encrypt_tree(
             Err(e) => return Err(e),
         }
     }
+    // New blobs must be on disk before a manifest refers to them.
+    sync_files(&written)?;
     rep.finish();
     Ok(entries
         .into_iter()
@@ -533,17 +649,24 @@ pub fn decrypt_tree(chest: &Path, id: &str, key: &Key, manifest: &Manifest, dest
     for e in manifest.entries.iter().filter(|e| e.kind == EntryKind::Dir) {
         fs::create_dir_all(dest.join(safe_rel(&e.path)?))?;
     }
-    files.par_iter().try_for_each(|e| -> Result<()> {
+    let idx: Vec<usize> = (0..files.len()).collect();
+    for_each_file(&idx, |i| files[i].size, |i| -> Result<()> {
+        let e = files[i];
         let rel = safe_rel(&e.path)?;
         let out = dest.join(&rel);
         if let Some(parent) = out.parent() {
             fs::create_dir_all(parent)?;
         }
         let blob = e.blob.as_deref().unwrap();
-        crypto::decrypt_file(key, &blob_aad(id, blob), &blob_path(chest, blob), Some(&out), &|n| rep.add_bytes(n))?;
-        let mode = if e.mode == 0 { 0o644 } else { e.mode };
-        fs::set_permissions(&out, fs::Permissions::from_mode(mode | 0o600))?;
-        filetime::set_file_mtime(&out, FileTime::from_unix_time(e.mtime_s, e.mtime_ns))?;
+        let mode = if e.mode == 0 { 0o644 } else { e.mode } | 0o600;
+        let file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&out)?;
+        crypto::decrypt_into(key, &blob_aad(id, blob), &blob_path(chest, blob), Some(&file), &|n| rep.add_bytes(n))?;
+        if mode & 0o022 != 0 || mode & 0o7000 != 0 {
+            // Bits the umask strips at creation.
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        let mtime = FileTime::from_unix_time(e.mtime_s, e.mtime_ns);
+        filetime::set_file_handle_times(&file, Some(mtime), Some(mtime))?;
         rep.add_item();
         Ok(())
     })?;
@@ -572,7 +695,9 @@ pub fn verify(chest: &Path, id: &str, key: &Key, manifest: &Manifest, sink: Prog
     let files: Vec<&Entry> = manifest.entries.iter().filter(|e| e.kind == EntryKind::File).collect();
     let total: u64 = files.iter().map(|e| e.size).sum();
     let rep = Reporter::new("verifying", total, files.len() as u64, sink);
-    files.par_iter().try_for_each(|e| -> Result<()> {
+    let idx: Vec<usize> = (0..files.len()).collect();
+    for_each_file(&idx, |i| files[i].size, |i| -> Result<()> {
+        let e = files[i];
         let blob = e.blob.as_deref().unwrap();
         crypto::decrypt_file(key, &blob_aad(id, blob), &blob_path(chest, blob), None, &|n| rep.add_bytes(n))?;
         rep.add_item();
@@ -621,6 +746,9 @@ pub fn sync_workspace(
     sink: ProgressFn,
 ) -> Result<Manifest> {
     let entries = encrypt_tree(workspace, chest, &header.id, key, Some(baseline), sink)?;
+    if entries == baseline.entries && *settings == baseline.settings {
+        return Ok(baseline.clone()); // nothing to write
+    }
     let m = Manifest { version: FORMAT_VERSION, entries, settings: settings.clone(), updated: now_unix() };
     write_manifest(chest, header, key, &m)?;
     gc_blobs(chest, &m)?;
@@ -762,7 +890,7 @@ mod tests {
         assert_eq!(blobs_before.len(), blobs_after.len());
 
         // Modify, delete, add.
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(ws.join("a.txt"), b"changed!").unwrap();
         fs::remove_file(ws.join("sub/deep/c.md")).unwrap();
         fs::write(ws.join("new.txt"), b"new").unwrap();

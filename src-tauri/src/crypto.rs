@@ -9,13 +9,15 @@
 //!   encryption of arbitrarily large files.
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{Read, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use argon2::{Algorithm, Argon2, Params, Version};
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand::RngCore;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -137,38 +139,68 @@ fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     Ok(n)
 }
 
-/// Encrypts the file at `src` into `dst` using the chunked stream format.
-/// `on_bytes` is called with the number of plaintext bytes processed.
-pub fn encrypt_file(
-    key: &[u8; 32],
-    aad: &[u8],
-    src: &Path,
-    dst: &Path,
-    on_bytes: &dyn Fn(u64),
-) -> Result<()> {
+/// Files at least this big are split across cores, one chunk per task.
+/// Smaller files are handled whole by one core (the tree is already
+/// processed in parallel, file by file).
+pub const PARALLEL_MIN: u64 = 4 * CHUNK_SIZE as u64;
+
+/// Progress callback, called with the number of plaintext bytes processed.
+pub type OnBytes<'a> = &'a (dyn Fn(u64) + Sync);
+
+fn blob_header(prefix: &[u8; NONCE_PREFIX_LEN], chunk_size: usize) -> [u8; BLOB_HEADER_LEN] {
+    let mut h = [0u8; BLOB_HEADER_LEN];
+    h[..4].copy_from_slice(BLOB_MAGIC);
+    h[4..4 + NONCE_PREFIX_LEN].copy_from_slice(prefix);
+    h[4 + NONCE_PREFIX_LEN..].copy_from_slice(&(chunk_size as u32).to_le_bytes());
+    h
+}
+
+/// Encrypts `src` into a new blob at `dst`.
+///
+/// Data is not fsynced here: callers write many blobs, then flush them in one
+/// parallel pass (see `chest::sync_files`), which is far cheaper on APFS than
+/// syncing each file as it is written.
+pub fn encrypt_file(key: &[u8; 32], aad: &[u8], src: &Path, dst: &Path, on_bytes: OnBytes) -> Result<()> {
     let cipher = XChaCha20Poly1305::new(key.into());
     let mut prefix = [0u8; NONCE_PREFIX_LEN];
     rand::thread_rng().fill_bytes(&mut prefix);
+    let input = File::open(src)?;
+    let size = input.metadata()?.len();
+    let mut out = File::create(dst)?;
 
-    let mut reader = BufReader::with_capacity(CHUNK_SIZE, File::open(src)?);
-    let out = File::create(dst)?;
-    let mut writer = BufWriter::with_capacity(CHUNK_SIZE + 64, out);
-    writer.write_all(BLOB_MAGIC)?;
-    writer.write_all(&prefix)?;
-    writer.write_all(&(CHUNK_SIZE as u32).to_le_bytes())?;
+    if size >= PARALLEL_MIN {
+        match encrypt_chunks_parallel(&cipher, aad, &prefix, &input, &out, size, on_bytes) {
+            Ok(()) => {
+                out.write_all_at(&blob_header(&prefix, CHUNK_SIZE), 0)?;
+                return Ok(());
+            }
+            // The file shrank while we read it: start over, sequentially.
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                out.set_len(0)?;
+                rand::thread_rng().fill_bytes(&mut prefix);
+            }
+            Err(e) => return Err(e),
+        }
+    }
 
-    // Double buffering lets us know whether the current chunk is the last.
-    let mut cur = vec![0u8; CHUNK_SIZE];
-    let mut next = vec![0u8; CHUNK_SIZE];
-    let mut cur_len = read_full(&mut reader, &mut cur)?;
+    out.write_all(&blob_header(&prefix, CHUNK_SIZE))?;
+    // Read at most `size` bytes: data appended meanwhile is picked up by the
+    // next save, because the file's mtime changed.
+    let mut reader = (&input).take(size);
+    let cap = (size as usize).clamp(1, CHUNK_SIZE);
+    let mut cur = Zeroizing::new(vec![0u8; cap + TAG_LEN]);
+    let mut next = Zeroizing::new(vec![0u8; if size as usize >= CHUNK_SIZE { cap + TAG_LEN } else { 0 }]);
+    let mut cur_len = read_full(&mut reader, &mut cur[..cap])?;
     let mut counter: u32 = 0;
     loop {
-        let next_len = if cur_len == CHUNK_SIZE { read_full(&mut reader, &mut next)? } else { 0 };
+        // Look one chunk ahead to know whether this one is the last.
+        let next_len = if cur_len == CHUNK_SIZE { read_full(&mut reader, &mut next[..cap])? } else { 0 };
         let last = next_len == 0;
-        let ct = cipher
-            .encrypt(&chunk_nonce(&prefix, counter, last), Payload { msg: &cur[..cur_len], aad })
+        let tag = cipher
+            .encrypt_in_place_detached(&chunk_nonce(&prefix, counter, last), aad, &mut cur[..cur_len])
             .map_err(|_| Error::Crypto)?;
-        writer.write_all(&ct)?;
+        cur[cur_len..cur_len + TAG_LEN].copy_from_slice(&tag);
+        out.write_all(&cur[..cur_len + TAG_LEN])?;
         on_bytes(cur_len as u64);
         if last {
             break;
@@ -177,28 +209,58 @@ pub fn encrypt_file(
         std::mem::swap(&mut cur, &mut next);
         cur_len = next_len;
     }
-    // Wipe plaintext buffers.
-    zeroize::Zeroize::zeroize(&mut cur);
-    zeroize::Zeroize::zeroize(&mut next);
-    let file = writer.into_inner().map_err(|e| Error::Io(e.into_error()))?;
-    file.sync_data()?;
     Ok(())
 }
 
-/// Decrypts a blob into `dst` (or only authenticates it when `dst` is None).
-pub fn decrypt_file(
-    key: &[u8; 32],
+fn encrypt_chunks_parallel(
+    cipher: &XChaCha20Poly1305,
     aad: &[u8],
-    src: &Path,
-    dst: Option<&Path>,
-    on_bytes: &dyn Fn(u64),
+    prefix: &[u8; NONCE_PREFIX_LEN],
+    input: &File,
+    out: &File,
+    size: u64,
+    on_bytes: OnBytes,
 ) -> Result<()> {
+    let chunk = CHUNK_SIZE as u64;
+    let n = size.div_ceil(chunk);
+    if n > u32::MAX as u64 {
+        return Err(Error::Invalid("file too large".into()));
+    }
+    out.set_len(BLOB_HEADER_LEN as u64 + size + n * TAG_LEN as u64)?;
+    (0..n).into_par_iter().try_for_each_init(
+        || Zeroizing::new(vec![0u8; CHUNK_SIZE + TAG_LEN]),
+        |buf, i| -> Result<()> {
+            let off = i * chunk;
+            let len = (size - off).min(chunk) as usize;
+            input.read_exact_at(&mut buf[..len], off)?;
+            let tag = cipher
+                .encrypt_in_place_detached(&chunk_nonce(prefix, i as u32, i == n - 1), aad, &mut buf[..len])
+                .map_err(|_| Error::Crypto)?;
+            buf[len..len + TAG_LEN].copy_from_slice(&tag);
+            out.write_all_at(&buf[..len + TAG_LEN], BLOB_HEADER_LEN as u64 + i * (chunk + TAG_LEN as u64))?;
+            on_bytes(len as u64);
+            Ok(())
+        },
+    )
+}
+
+/// Decrypts and authenticates the blob at `src`. With `dst`, the plaintext is
+/// written there; without, the blob is only verified.
+pub fn decrypt_file(key: &[u8; 32], aad: &[u8], src: &Path, dst: Option<&Path>, on_bytes: OnBytes) -> Result<()> {
+    let out = match dst {
+        Some(p) => Some(File::create(p)?),
+        None => None,
+    };
+    decrypt_into(key, aad, src, out.as_ref(), on_bytes)
+}
+
+/// Like `decrypt_file`, writing into an already open file.
+pub fn decrypt_into(key: &[u8; 32], aad: &[u8], src: &Path, out: Option<&File>, on_bytes: OnBytes) -> Result<()> {
     let cipher = XChaCha20Poly1305::new(key.into());
-    let f = File::open(src)?;
-    let total = f.metadata()?.len();
-    let mut reader = BufReader::with_capacity(CHUNK_SIZE + 64, f);
+    let mut input = File::open(src)?;
+    let total = input.metadata()?.len();
     let mut header = [0u8; BLOB_HEADER_LEN];
-    if read_full(&mut reader, &mut header)? != BLOB_HEADER_LEN || &header[..4] != BLOB_MAGIC {
+    if read_full(&mut input, &mut header)? != BLOB_HEADER_LEN || &header[..4] != BLOB_MAGIC {
         return Err(Error::Corrupt("bad blob header".into()));
     }
     let mut prefix = [0u8; NONCE_PREFIX_LEN];
@@ -216,35 +278,48 @@ pub fn decrypt_file(
     if n_chunks > u32::MAX as u64 {
         return Err(Error::Corrupt("blob too large".into()));
     }
+    let plain_len = payload - n_chunks * TAG_LEN as u64;
+    // Every chunk but the last must be full, and the last can't be empty
+    // unless it's the only one.
+    let last_enc = payload - (n_chunks - 1) * enc_chunk;
+    if last_enc < TAG_LEN as u64 || (n_chunks > 1 && last_enc == TAG_LEN as u64) {
+        return Err(Error::Corrupt("truncated chunk".into()));
+    }
 
-    let mut writer = match dst {
-        Some(p) => Some(BufWriter::with_capacity(chunk_size, File::create(p)?)),
-        None => None,
-    };
-    let mut buf = vec![0u8; chunk_size + TAG_LEN];
-    for i in 0..n_chunks {
+    // Chunk i: ciphertext at header + i * enc_chunk, plaintext at i * chunk_size.
+    let do_chunk = |buf: &mut [u8], i: u64, read: &mut dyn FnMut(&mut [u8], u64) -> std::io::Result<()>| -> Result<()> {
         let last = i == n_chunks - 1;
-        let want = if last { (payload - i * enc_chunk) as usize } else { enc_chunk as usize };
-        if want < TAG_LEN {
-            return Err(Error::Corrupt("truncated chunk".into()));
-        }
-        let got = read_full(&mut reader, &mut buf[..want])?;
-        if got != want {
-            return Err(Error::Corrupt("truncated blob".into()));
-        }
-        let mut pt = cipher
-            .decrypt(&chunk_nonce(&prefix, i as u32, last), Payload { msg: &buf[..want], aad })
+        let want = if last { last_enc as usize } else { enc_chunk as usize };
+        read(&mut buf[..want], BLOB_HEADER_LEN as u64 + i * enc_chunk).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof { Error::Corrupt("truncated blob".into()) } else { e.into() }
+        })?;
+        let (data, tag) = buf[..want].split_at_mut(want - TAG_LEN);
+        cipher
+            .decrypt_in_place_detached(&chunk_nonce(&prefix, i as u32, last), aad, data, (&*tag).into())
             .map_err(|_| Error::Crypto)?;
-        if let Some(w) = writer.as_mut() {
-            w.write_all(&pt)?;
+        if let Some(o) = out {
+            o.write_all_at(data, i * chunk_size as u64)?;
         }
-        on_bytes(pt.len() as u64);
-        zeroize::Zeroize::zeroize(&mut pt);
+        on_bytes(data.len() as u64);
+        Ok(())
+    };
+
+    if let Some(o) = out {
+        o.set_len(plain_len)?;
     }
-    if let Some(w) = writer {
-        w.into_inner().map_err(|e| Error::Io(e.into_error()))?;
+    if plain_len >= PARALLEL_MIN {
+        let src_file = &input;
+        (0..n_chunks).into_par_iter().try_for_each_init(
+            || Zeroizing::new(vec![0u8; chunk_size + TAG_LEN]),
+            |buf, i| do_chunk(buf, i, &mut |b, off| src_file.read_exact_at(b, off)),
+        )
+    } else {
+        let mut buf = Zeroizing::new(vec![0u8; (enc_chunk.min(payload)) as usize]);
+        for i in 0..n_chunks {
+            do_chunk(&mut buf, i, &mut |b, _| input.read_exact(b))?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -280,6 +355,72 @@ mod tests {
                 assert!(decrypt_file(&k, b"x", &enc, None, &|_| {}).is_err());
             }
         }
+    }
+
+    /// Reference implementation of the blob format, chunk by chunk, so the
+    /// parallel paths are checked against the format and not just themselves.
+    fn reference_encrypt(key: &[u8; 32], aad: &[u8], data: &[u8]) -> Vec<u8> {
+        let cipher = XChaCha20Poly1305::new(key.into());
+        let prefix = [9u8; NONCE_PREFIX_LEN];
+        let mut out = blob_header(&prefix, CHUNK_SIZE).to_vec();
+        let chunks: Vec<&[u8]> = if data.is_empty() { vec![&[][..]] } else { data.chunks(CHUNK_SIZE).collect() };
+        for (i, c) in chunks.iter().enumerate() {
+            let n = chunk_nonce(&prefix, i as u32, i == chunks.len() - 1);
+            out.extend(cipher.encrypt(&n, Payload { msg: c, aad }).unwrap());
+        }
+        out
+    }
+
+    fn reference_decrypt(key: &[u8; 32], aad: &[u8], blob: &[u8]) -> Vec<u8> {
+        let cipher = XChaCha20Poly1305::new(key.into());
+        let prefix: [u8; NONCE_PREFIX_LEN] = blob[4..4 + NONCE_PREFIX_LEN].try_into().unwrap();
+        let body = &blob[BLOB_HEADER_LEN..];
+        let chunks: Vec<&[u8]> = body.chunks(CHUNK_SIZE + TAG_LEN).collect();
+        let mut out = Vec::new();
+        for (i, c) in chunks.iter().enumerate() {
+            let n = chunk_nonce(&prefix, i as u32, i == chunks.len() - 1);
+            out.extend(cipher.decrypt(&n, Payload { msg: c, aad }).unwrap());
+        }
+        out
+    }
+
+    #[test]
+    fn parallel_paths_match_the_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = random_key();
+        let p = PARALLEL_MIN as usize;
+        for size in [p - 1, p, p + 17, 6 * CHUNK_SIZE, 9 * CHUNK_SIZE + 5] {
+            let data: Vec<u8> = (0..size).map(|i| (i * 7 % 253) as u8).collect();
+            let (src, enc, out) = (dir.path().join("s"), dir.path().join("e"), dir.path().join("o"));
+            std::fs::write(&src, &data).unwrap();
+            encrypt_file(&k, b"x", &src, &enc, &|_| {}).unwrap();
+            let blob = std::fs::read(&enc).unwrap();
+            assert_eq!(reference_decrypt(&k, b"x", &blob), data, "encrypt, size {size}");
+            std::fs::write(&enc, reference_encrypt(&k, b"x", &data)).unwrap();
+            decrypt_file(&k, b"x", &enc, Some(&out), &|_| {}).unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), data, "decrypt, size {size}");
+            // Any flipped byte, in any chunk, is rejected.
+            let mut bad = std::fs::read(&enc).unwrap();
+            let mid = BLOB_HEADER_LEN + bad.len() / 2 - BLOB_HEADER_LEN / 2;
+            bad[mid] ^= 1;
+            std::fs::write(&enc, &bad).unwrap();
+            assert!(decrypt_file(&k, b"x", &enc, None, &|_| {}).is_err(), "tamper, size {size}");
+        }
+    }
+
+    #[test]
+    fn progress_counts_every_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = random_key();
+        let size = 5 * CHUNK_SIZE + 3;
+        let (src, enc) = (dir.path().join("s"), dir.path().join("e"));
+        std::fs::write(&src, vec![1u8; size]).unwrap();
+        let n = std::sync::atomic::AtomicU64::new(0);
+        encrypt_file(&k, b"x", &src, &enc, &|b| { n.fetch_add(b, std::sync::atomic::Ordering::Relaxed); }).unwrap();
+        assert_eq!(n.load(std::sync::atomic::Ordering::Relaxed), size as u64);
+        n.store(0, std::sync::atomic::Ordering::Relaxed);
+        decrypt_file(&k, b"x", &enc, None, &|b| { n.fetch_add(b, std::sync::atomic::Ordering::Relaxed); }).unwrap();
+        assert_eq!(n.load(std::sync::atomic::Ordering::Relaxed), size as u64);
     }
 
     #[test]

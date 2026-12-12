@@ -462,7 +462,7 @@ impl Manager {
                 )));
             }
             chest::sync_workspace(&chest_path, &c.header, &c.key, &ws, &c.baseline, &settings, self.progress_fn(id))?;
-            fs::remove_dir_all(&ws)?;
+            chest::remove_tree(&ws)?;
             let _ = fs::remove_dir_all(self.workspace_parent(id));
             Ok(())
         })();

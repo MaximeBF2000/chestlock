@@ -388,6 +388,40 @@ pub fn open_item(mgr: Mgr, id: String, path: String) -> Result<()> {
     Ok(())
 }
 
+/// Applications able to open an item, for the "Open With" menu.
+#[tauri::command]
+pub fn apps_for_item(mgr: Mgr, id: String, path: String) -> Result<Vec<crate::macos::AppInfo>> {
+    let p = fsops::resolve(&mgr.workspace(&id)?, &path)?;
+    Ok(crate::macos::apps_for(&p))
+}
+
+/// Name and icon of an application picked with "Other…".
+#[tauri::command]
+pub fn app_info(path: String) -> Result<crate::macos::AppInfo> {
+    let p = PathBuf::from(&path);
+    if p.extension().map(|e| e != "app").unwrap_or(true) || !p.is_dir() {
+        return Err(Error::Invalid("Choose an application".into()));
+    }
+    Ok(crate::macos::AppInfo {
+        name: p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        icon: crate::macos::icon_data_url(&p),
+        path,
+        is_default: false,
+    })
+}
+
+#[tauri::command]
+pub fn open_with(mgr: Mgr, id: String, paths: Vec<String>, app: String) -> Result<()> {
+    let root = mgr.workspace(&id)?;
+    let abs = paths.iter().map(|p| fsops::resolve(&root, p)).collect::<Result<Vec<_>>>()?;
+    let app = PathBuf::from(app);
+    if app.extension().map(|e| e != "app").unwrap_or(true) || !app.is_dir() {
+        return Err(Error::Invalid("This application no longer exists".into()));
+    }
+    Command::new("open").arg("-a").arg(&app).args(abs).spawn()?;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn reveal_item(mgr: Mgr, id: String, path: String) -> Result<()> {
     let root = mgr.workspace(&id)?;

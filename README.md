@@ -24,6 +24,7 @@ A chest is a folder with a lock. Open it, use it, close it.
 | **A real file browser** | Icon and list views, expandable folders in list view, sidebar tree, breadcrumbs, back/forward, sort, search across the whole chest, inspector with previews, Space to preview (images, video, audio, PDF, text), Quick Look, rename in place. |
 | **Finder-style editing** | Multi-select (⌘/⇧-click, rubber band, keyboard), drag to move (⌥ to copy), ⌘C / ⌘X / ⌘V, duplicate, delete, new folder, new text file, context menus everywhere. |
 | **Works with Finder** | Drop files from Finder into a chest. ⌘C in Chestlock, ⌘V in Finder, and the reverse. **Open in Finder** shows the unlocked chest as a normal Finder window. **Export Decrypted Copy** saves files outside the chest. |
+| **Open With** | Right-click, then **Open With**: the apps macOS knows can open the item, with their icons. The default app comes first, then the ones you picked recently, then the rest. **Other…** lets you choose any app, and it's remembered. Works on folders too (VS Code, iTerm…). |
 | **Copy paths** | Right-click, then **Copy Absolute Path** (the file on disk while unlocked) or **Copy Relative Path** (from the chest root, e.g. `Legal/Lease agreement.pdf`). |
 | **Auto-lock** | Per-chest rules for how long it stays open. [Details below](#auto-lock-rules). |
 | **Wrong-password cooldown** | After a wrong password, the chest refuses every attempt for 5 seconds, the right password included. |
@@ -134,6 +135,30 @@ Read this before trusting it with anything important.
 - **Forget the password, lose the files.** No recovery, no backdoor, no reset. The hint is stored unencrypted, so keep it vague.
 - **The app isn't signed or notarized**, and the code hasn't been audited.
 
+## Performance
+
+Unlocking decrypts the whole chest and locking re-encrypts what changed, so speed matters. Measured on a MacBook Pro M5 Max (18 cores), internal SSD:
+
+| Folder | Protect | Unlock | Lock, nothing changed | Lock, 1% of files edited |
+| --- | --- | --- | --- | --- |
+| 20,000 files of 4 KB (code, notes) | 1.3 s | 0.9 s | 0.5 s | 0.5 s |
+| 2,000 files of 1 MB (documents) | 0.5 s | 0.3 s | 0.1 s | 0.1 s |
+| 1,000 photos of 6 MB + 3,000 small files (6.4 GB) | 1.4 s | 0.8 s | 0.2 s | 0.2 s |
+| 4 videos of 1 GB | 1.1 s | 0.7 s | 0.04 s | 0.9 s |
+
+Unlock includes the password check (about 65 ms, Argon2id is slow on purpose). Lock includes deleting the working copy.
+
+How it gets there:
+
+- **Every core, chosen per file.** Files under 256 KB are bound by the filesystem, which doesn't scale past a few threads, so they use 4. Bigger files are bound by the cipher and use all cores. Files of 4 MB or more are also split across cores chunk by chunk, so one big video doesn't run on a single core.
+- **Only what changed.** Locking re-encrypts files whose size or modification time changed. When nothing changed, nothing is written.
+- **One flush per batch.** New blobs are written, then flushed together, then the manifest is written with a full flush. That's as safe as flushing each file (a manifest on disk never points to a blob that isn't) and was 60× faster for many small files.
+- **NEON.** The cipher runs on Apple silicon's vector unit: about 1.1 GB/s per core instead of 0.6.
+
+A file is the unit of encryption: editing a few bytes of a 1 GB video re-encrypts the whole file (about 0.2 s per GB).
+
+Reads in these numbers come from the memory cache, as they usually do when a chest was locked recently. A chest read cold from the SSD unlocks a bit slower.
+
 ## Keyboard shortcuts
 
 | Action | Keys |
@@ -182,6 +207,12 @@ cd src-tauri && cargo test  # crypto, chest format, file operations
 cd src-tauri && cargo build && CHESTLOCK_SELFTEST=1 ./target/debug/chestlock
 ```
 
+**Performance.** `examples/perf.rs` generates test folders (many small files, documents, photos, large videos) and times every stage: protect, unlock, lock with nothing changed, lock after edits, deleting the working copy. Datasets are cached between runs.
+
+```bash
+cd src-tauri && cargo run --release --example perf -- --only small,large
+```
+
 **Screenshots.** The images in this README are the real UI running on fake data, driven by headless Chrome. To regenerate them, start `npm run dev`, then:
 
 ```bash
@@ -208,6 +239,7 @@ npm run screenshots
 | `src-tauri/src/commands.rs` | Commands the UI calls |
 | `src/chest/` | Unlock screen, file browser, inspector, settings |
 | `src/library/` | Library window, New Chest and Protect a Folder dialogs |
+| `src-tauri/examples/perf.rs` | Performance benchmark |
 | `src/mock.ts` | Fake backend for working on the UI in a browser |
 
 What changed and when: [CHANGELOG.md](CHANGELOG.md).

@@ -180,6 +180,8 @@ export async function mockInvoke(cmd: string, a: Record<string, any>): Promise<u
     case "open_chest_path": return chests[0].id;
     case "trash_paths": return;
     case "clipboard_text": return true;
+    case "app_info": return { name: "Sublime Text", path: a.path, is_default: false, icon: null };
+    case "open_with": return;
   }
   // explorer
   const c = chest(a.id);
@@ -189,6 +191,11 @@ export async function mockInvoke(cmd: string, a: Record<string, any>): Promise<u
     case "list_dir": {
       const n = nodeAt(root, a.path);
       return [...n.children!.values()].filter((x) => c.settings.show_hidden || !x.name.startsWith(".")).map((x) => item(c, join(a.path, x.name), x));
+    }
+    case "apps_for_item": {
+      const n = nodeAt(root, a.path);
+      const names = n.dir ? ["Finder", "iTerm", "Visual Studio Code"] : a.path.endsWith(".pdf") ? ["Preview", "Google Chrome", "Pages"] : ["TextEdit", "Visual Studio Code", "Xcode", "Pages"];
+      return names.map((name, i) => ({ name, path: `/Applications/${name}.app`, is_default: i === 0, icon: null }));
     }
     case "stat_item": return item(c, a.path, nodeAt(root, a.path));
     case "dir_stats": {

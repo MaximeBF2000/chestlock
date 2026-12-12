@@ -1,7 +1,10 @@
-mod chest;
+#[doc(hidden)]
+pub mod chest; // public for examples/perf.rs
 mod commands;
-mod crypto;
-mod error;
+#[doc(hidden)]
+pub mod crypto;
+#[doc(hidden)]
+pub mod error;
 mod fsops;
 mod library;
 mod macos;
@@ -290,6 +293,9 @@ pub fn run() {
             commands::clipboard_copy,
             commands::clipboard_files,
             commands::clipboard_text,
+            commands::apps_for_item,
+            commands::app_info,
+            commands::open_with,
             commands::clipboard_paste,
             commands::drag_icon_path,
         ])

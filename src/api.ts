@@ -86,6 +86,20 @@ export async function pickFiles(title: string): Promise<string[]> {
   return Array.isArray(r) ? r : [r];
 }
 
+export async function pickApp(): Promise<string | null> {
+  if (!isTauri) return "/Applications/Sublime Text.app";
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const r = await open({ multiple: false, directory: false, title: "Choose an Application", defaultPath: "/Applications", filters: [{ name: "Applications", extensions: ["app"] }] });
+  return typeof r === "string" ? r : null;
+}
+
+export interface AppInfo {
+  name: string;
+  path: string;
+  is_default: boolean;
+  icon: string | null;
+}
+
 export async function pickChest(): Promise<string | null> {
   if (!isTauri) return null;
   const { open } = await import("@tauri-apps/plugin-dialog");
@@ -166,6 +180,9 @@ export const api = {
   revealItem: (id: string, path: string) => call<void>("reveal_item", { id, path }),
   quicklook: (id: string, paths: string[]) => call<void>("quicklook", { id, paths }),
   clipboardCopy: (id: string, paths: string[]) => call<boolean>("clipboard_copy", { id, paths }),
+  appsForItem: (id: string, path: string) => call<AppInfo[]>("apps_for_item", { id, path }),
+  appInfo: (path: string) => call<AppInfo>("app_info", { path }),
+  openWith: (id: string, paths: string[], app: string) => call<void>("open_with", { id, paths, app }),
   clipboardText: (text: string) => call<boolean>("clipboard_text", { text }),
   clipboardFiles: () => call<string[]>("clipboard_files"),
   clipboardPaste: (id: string, dest: string, cut: string[]) => call<PasteResult>("clipboard_paste", { id, dest, cut }),
